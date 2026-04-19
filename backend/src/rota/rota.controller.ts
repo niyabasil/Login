@@ -1,4 +1,4 @@
-import { Controller, Get, Param, Post, Query, Req, UseGuards, Body } from '@nestjs/common';
+import { Controller, Get, Param, Post, Query, Req, UseGuards, Body, Patch } from '@nestjs/common';
 import { RotaService } from './rota.service';
 import { AuthGuard } from '@nestjs/passport';
 
@@ -22,12 +22,35 @@ export class RotaController {
 
   @UseGuards(AuthGuard('jwt'))
   @Post('shifts/:shiftId/clockin')
-  clockIn(
-    @Param('shiftId') shiftId: string,
-    @Body() body,
-    @Req() req
-  ) {
-    return this.rotaService.clockIn(shiftId, body, req.user.userId);
+  clockIn(@Param('shiftId') shiftId: string, @Req() req, @Body() body) {
+    return this.rotaService.clockIn(
+      req.user.userId,
+      Number(shiftId),
+      body
+    );
+  }
+
+  @UseGuards(AuthGuard('jwt'))
+  @Get('shifts/open')
+  getOpenShifts(@Req() req, @Query() query) {
+    return this.rotaService.getOpenShifts(
+      req.user.userId,
+      query
+    );
   }
   
+
+  @UseGuards(AuthGuard('jwt'))
+  @Patch('timesheets/:timesheetId/clockout')
+  clockOut(
+    @Param('timesheetId') timesheetId: string,
+    @Req() req,
+    @Body() body
+  ) {
+    return this.rotaService.clockOut(
+      req.user.userId,
+      Number(timesheetId),
+      body
+    );
+  }
 }
