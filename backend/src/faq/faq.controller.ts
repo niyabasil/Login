@@ -1,4 +1,4 @@
-import { Controller, Post, Body, Get, Put, Delete, Param, UploadedFile, UseInterceptors } from '@nestjs/common';
+import { Controller, Post, Body, Get, Put, Delete, Param, UploadedFile, UseInterceptors, } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { diskStorage } from 'multer';
 import { FaqService } from './faq.service';
@@ -11,7 +11,7 @@ export class FaqController {
 
   @UseGuards(AuthGuard('jwt'))
   @Get()
-   getFaq() {
+  getFaq() {
     return this.faqService.getFaqs();
   }
 
@@ -28,23 +28,23 @@ export class FaqController {
   }
 
   // Upload Media
-@Post('upload')
-@UseInterceptors(
-  FileInterceptor('file', {
-    storage: diskStorage({
-      destination: './uploads',
-      filename: (req, file, callback) => {
-        const uniqueName = Date.now() + '-' + file.originalname;
-        callback(null, uniqueName);
-      },
+  @Post('upload')
+  @UseInterceptors(
+    FileInterceptor('file', {
+      storage: diskStorage({
+        destination: './uploads',
+        filename: (req, file, callback) => {
+          const uniqueName = Date.now() + '-' + file.originalname;
+          callback(null, uniqueName);
+        },
+      }),
     }),
-  }),
-)
-uploadFile(@UploadedFile() file: Express.Multer.File) {
-  return {
-    path: `/uploads/${file.filename}`,
-  };
-}
+  )
+  uploadFile(@UploadedFile() file: Express.Multer.File) {
+    return {
+      path: `/uploads/${file.filename}`,
+    };
+  }
 
   // Get FAQs
   @Get()
@@ -63,5 +63,4 @@ uploadFile(@UploadedFile() file: Express.Multer.File) {
   deleteFaq(@Param('id') id: string) {
     return this.faqService.deleteFaq(id);
   }
-
 }

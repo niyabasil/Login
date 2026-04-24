@@ -1,4 +1,4 @@
-import { Controller, Get, Param, Post, Query, Req, UseGuards, Body, Patch } from '@nestjs/common';
+import { Controller, Get, Param, Post, Query, Req, UseGuards, Body, Patch, } from '@nestjs/common';
 import { RotaService } from './rota.service';
 import { AuthGuard } from '@nestjs/passport';
 
@@ -6,51 +6,63 @@ import { AuthGuard } from '@nestjs/passport';
 export class RotaController {
   constructor(private readonly rotaService: RotaService) {}
 
+  // GET /rota/shifts/mine
   @UseGuards(AuthGuard('jwt'))
   @Get('shifts/mine')
   getMyShifts(
     @Req() req: any,
     @Query('weekOffset') weekOffset: number,
-    @Query('timezone') timezone: string
+    @Query('timezone') timezone: string,
   ) {
     return this.rotaService.getMyShifts(
       req.user.userId,
       Number(weekOffset),
-      timezone
+      timezone,
     );
   }
 
-  @UseGuards(AuthGuard('jwt'))
-  @Post('shifts/:shiftId/clockin')
-  clockIn(@Param('shiftId') shiftId: string, @Req() req, @Body() body) {
-    return this.rotaService.clockIn(
-      req.user.userId,
-      Number(shiftId),
-      body
-    );
-  }
-
+  // GET /rota/shifts/open
   @UseGuards(AuthGuard('jwt'))
   @Get('shifts/open')
-  getOpenShifts(@Req() req, @Query() query) {
+  getOpenShifts(
+    @Req() req: any,
+    @Query() query: any,
+    @Query('timezone') timezone: string,
+  ) {
     return this.rotaService.getOpenShifts(
+      query,
       req.user.userId,
-      query
+      timezone,
     );
   }
-  
 
+  // POST /rota/shifts/:shiftId/clockin
+  @UseGuards(AuthGuard('jwt'))
+  @Post('shifts/:shiftId/clockin')
+  clockIn(
+    @Param('shiftId') shiftId: string,
+    @Req() req: any,
+    @Body() body: any,
+  ) {
+    return this.rotaService.clockIn(
+      shiftId,
+      req.user.userId,
+      body,
+    );
+  }
+
+  // PATCH /rota/timesheets/:timesheetId/clockout
   @UseGuards(AuthGuard('jwt'))
   @Patch('timesheets/:timesheetId/clockout')
   clockOut(
     @Param('timesheetId') timesheetId: string,
-    @Req() req,
-    @Body() body
+    @Req() req: any,
+    @Body() body: any,
   ) {
     return this.rotaService.clockOut(
+      timesheetId,
       req.user.userId,
-      Number(timesheetId),
-      body
+      body,
     );
   }
 }

@@ -1,148 +1,241 @@
-import { Injectable, BadRequestException } from '@nestjs/common';
-import { pool } from '../db';
+import { Injectable, BadRequestException, } from '@nestjs/common';
+import { InjectRepository } from '@nestjs/typeorm';
+import { Repository, IsNull, Between } from 'typeorm';
+
+import { Shift } from './entities/rota_shift.entity';
+import { RotaTimesheet } from './entities/rota_timesheet.entity';
+import { Location } from './entities/location.entity';
+import { User } from '../auth/entities/user.entity';
+import { ShiftResident } from './entities/rota_shift_residents.entity';
+import { RotaOpenShiftClaim } from './entities/rota_open_shift_claims.entity';
 
 @Injectable()
 export class RotaService {
+  constructor(
+    @InjectRepository(Shift)
+    private readonly shiftRepo: Repository<Shift>,
 
-  async getMyShifts(userId: number, weekOffset: number, timezone: string) {
-    const { start, end } = this.getWeekRange(weekOffset);
+    @InjectRepository(RotaTimesheet)
+    private readonly timesheetRepo: Repository<RotaTimesheet>,
 
-    // Get user (home location + contracted hours)
-    const userResult = await pool.query(
-      `SELECT latitude, longitude, contracted_hours FROM users WHERE id = $1`,
-      [userId]
-    );
-    const user = userResult.rows[0];
+    @InjectRepository(Location)
+    private readonly locationRepo: Repository<Location>,
 
-    // Get assigned shifts
-    const result = await pool.query(
-      `SELECT 
-        s.*, 
-        l.name as location_name,
-        l.full_address,
-        l.latitude,
-        l.longitude,
-        r.full_name
-       FROM shifts s
-       LEFT JOIN locations l ON l.id = s.location_id
-       LEFT JOIN residents r ON r.id = s.resident_id
-       WHERE s.employee_id = $1
-       AND s.start_time BETWEEN $2 AND $3
-       ORDER BY s.start_time ASC`,
-      [userId, start, end]
-    );
+    @InjectRepository(User)
+    private readonly userRepo: Repository<User>,
 
-    // Open shifts
-    const openShiftResult = await pool.query(
-      `SELECT DATE(start_time) as date
-       FROM shifts
-       WHERE employee_id IS NULL`
-    );
+    @InjectRepository(ShiftResident)
+    private readonly residentRepo: Repository<ShiftResident>,
 
-    const openShiftDates = new Set(
-      openShiftResult.rows.map(r =>
-        new Date(r.date).toISOString().split('T')[0]
-      )
-    );
+    @InjectRepository(RotaOpenShiftClaim)
+    private claimRepo: Repository<RotaOpenShiftClaim>,
+  ) {}
 
-    // Total hours
-    const totalHours = result.rows.reduce(
-      (sum, row) => sum + (row.duration_hours || 0),
-      0
-    );
+  // /rota/shifts/mine
 
-    const daysMap = {};
-
-    result.rows.forEach(row => {
-      const date = this.formatDate(new Date(row.start_time));
-      const dateObj = new Date(date);
-      const dayNum = dateObj.getDate();
-
-      const distanceKm = this.calculateDistance(
-        user?.latitude,
-        user?.longitude,
-        row.latitude,
-        row.longitude
-      );
-
-      daysMap[date] = {
-        date,
-        dayName: dateObj.toLocaleDateString('en-US', { weekday: 'long' }),
-        displayDate: `${dateObj.toLocaleDateString('en-US', { month: 'short' })} ${dayNum}${this.getOrdinal(dayNum)}`,
-        hasOpenShifts: openShiftDates.has(date),
-
-        shift: {
-          id: `shft_${row.id}`,
-          type: row.shift_type,
-          typeLabel: this.formatShiftType(row.shift_type),
-          accentColour: this.getAccentColour(row.shift_type),
-          status: row.status,
-
-          startTime: row.start_time,
-          endTime: row.end_time,
-          durationHours: row.duration_hours,
-
-          displayTimeRange: this.formatTimeRange(row.start_time, row.end_time),
-
-          location: {
-            id: `loc_${row.location_id}`,
-            name: row.location_name,
-            fullAddress: row.full_address,
-            latitude: row.latitude,
-            longitude: row.longitude,
-          },
-
-          distanceKm,
-
-          residents: [
-            {
-              id: `res_${row.resident_id}`,
-              displayName: this.getInitials(row.full_name),
-              fullName: row.full_name,
-            },
-          ],
-
-          groupLabel: row.group_label || null,
-          residentIcon: row.group_label ? 'group' : 'person',
-          notes: row.notes || null,
-
-          isClockInAvailable: this.isClockInAvailable(row.start_time),
-          isClockOutAvailable: false,
-          clockInStatus: 'not_started',
-        },
-      };
-    });
-
-    // Build days array
-    const daysArray: any[] = [];
-    let current = new Date(start);
-
-    while (current <= end) {
-      const dateStr = this.formatDate(current);
-      const dateObj = new Date(dateStr);
-      const dayNum = dateObj.getDate();
-
-      if (daysMap[dateStr]) {
-        daysArray.push(daysMap[dateStr]);
-      } else if (openShiftDates.has(dateStr)) {
-        daysArray.push({
-          date: dateStr,
-          dayName: dateObj.toLocaleDateString('en-US', { weekday: 'long' }),
-          displayDate: `${dateObj.toLocaleDateString('en-US', { month: 'short' })} ${dayNum}${this.getOrdinal(dayNum)}`,
-          hasOpenShifts: true,
-          shift: null,
-        });
-      }
-
-      current.setDate(current.getDate() + 1);
+  async getMyShifts(
+    userId: string,
+    weekOffset: number,
+    timezone: string,
+  ) {
+    if (weekOffset === undefined || !timezone) {
+      throw new BadRequestException('weekOffset and timezone required');
     }
 
+    const user = await this.userRepo.findOne({
+      where: { id: userId },
+    });
+
+    if (!user) throw new BadRequestException('User not found');
+
+    // WEEK CALC
+    const now = new Date();
+    const currentDay = now.getDay(); // 0 = Sunday
+    const mondayOffset = currentDay === 0 ? -6 : 1 - currentDay;
+
+    const monday = new Date(now);
+    monday.setDate(now.getDate() + mondayOffset + weekOffset * 7);
+
+    const sunday = new Date(monday);
+    sunday.setDate(monday.getDate() + 6);
+
+    const weekStart = monday.toISOString().split('T')[0];
+    const weekEnd = sunday.toISOString().split('T')[0];
+
+    // FETCH SHIFTS
+    const shifts = await this.shiftRepo.find({
+      where: {
+        user_id: userId,
+        week_start_date: weekStart,
+      },
+      relations: ['location', 'residents'],
+    });
+
+    // TOTAL HOURS
+    const totalHours = shifts.reduce(
+      (sum, s) => sum + Number(s.duration_hours || 0),
+      0,
+    );
+
+    // GROUP BY DAY
+    const daysMap: any = {};
+
+    for (const shift of shifts) {
+      const date = new Date(shift.start_time).toLocaleDateString('en-CA', { timeZone: 'Europe/London' });
+      const dateObj = new Date(date);
+
+      // OPEN SHIFT CHECK
+      const openShiftCount = await this.shiftRepo.count({
+        where: {
+          status: 'open',
+          user_id: IsNull(),
+          week_start_date: weekStart,
+          start_time: Between(
+            new Date(date + 'T00:00:00Z'),
+            new Date(date + 'T23:59:59Z'),
+          ),
+        },
+      });
+
+      const residents = await this.residentRepo.find({
+        where: { shift_id: shift.id },
+      });
+
+      const timesheet = await this.timesheetRepo.findOne({
+        where: { shift_id: shift.id, user_id: userId },
+      });
+
+      // CLOCK STATUS
+      let clockInStatus = 'not_started';
+
+      if (timesheet) {
+        if (timesheet.clocked_out_at) {
+          clockInStatus = 'completed';
+        } else {
+          clockInStatus = 'clocked_in';
+        }
+      }
+
+      const isClockOutAvailable = !!timesheet;
+
+      const nowTime = new Date().getTime();
+      const startTime = new Date(shift.start_time).getTime();
+
+      const isToday =
+        new Date().toDateString() ===
+        new Date(shift.start_time).toDateString();
+
+      const isClockInAvailable =
+        isToday &&
+        nowTime >= startTime - 30 * 60 * 1000 &&
+        nowTime <= startTime + 30 * 60 * 1000;
+
+      // DISTANCE
+      let distanceKm: number | null = null;
+
+      if (
+        user.home_latitude &&
+        user.home_longitude &&
+        shift.location
+      ) {
+        distanceKm =
+          this.calculateDistance(
+            user.home_latitude,
+            user.home_longitude,
+            shift.location.latitude,
+            shift.location.longitude,
+          ) / 1000;
+
+        distanceKm = Number((distanceKm).toFixed(1));
+      }
+
+      // BUILD SHIFT
+      daysMap[date] = {
+        date,
+        dayName: dateObj.toLocaleDateString('en-US', {
+          weekday: 'long',
+        }),
+        displayDate: dateObj.toLocaleDateString('en-US', {
+          month: 'short',
+          day: 'numeric',
+        }),
+        hasOpenShifts: false,
+        shift: {
+          id: shift.id,
+          type: shift.type,
+          typeLabel: shift.type_label,
+          accentColour: shift.accent_colour,
+          status: shift.status,
+          startTime: shift.start_time,
+          endTime: shift.end_time,
+          durationHours: Number(shift.duration_hours),
+          displayTimeRange: this.formatTimeRange(
+            shift.start_time,
+            shift.end_time,
+            timezone,
+          ),
+          location: {
+            id: shift.location.id,
+            name: shift.location.name,
+            fullAddress: shift.location.full_address,
+            latitude: shift.location.latitude,
+            longitude: shift.location.longitude,
+          },
+          distanceKm,
+          residents: residents.map((r) => ({
+            id: r.resident_id,
+            displayName: r.display_name,
+            fullName: r.full_name,
+          })),
+          groupLabel: shift.group_label,
+          residentIcon: shift.resident_icon,
+          notes: shift.notes,
+          isClockInAvailable,
+          isClockOutAvailable,
+          clockInStatus,
+        },
+      };
+    }
+
+    // ADD OPEN SHIFT DAYS (NO USER SHIFT)
+    const openShifts = await this.shiftRepo.find({
+      where: {
+        status: 'open',
+        user_id: IsNull(),
+        week_start_date: weekStart,
+      },
+    });
+
+    for (const os of openShifts) {
+      const dateStr = new Date(os.start_time).toLocaleDateString('en-CA', { timeZone: timezone });
+
+      // check if already exists (user already has shift that day)
+      if (!daysMap[dateStr]) {
+        const dateObj = new Date(dateStr);
+
+        daysMap[dateStr] = {
+          date: dateStr,
+          dayName: dateObj.toLocaleDateString('en-US', {
+            weekday: 'long',
+          }),
+          displayDate: dateObj.toLocaleDateString('en-US', {
+            month: 'short',
+            day: 'numeric',
+          }),
+          hasOpenShifts: true,
+          shift: null,
+        };
+      }
+    }
+
+    const days = Object.values(daysMap);
+
     return {
-      weekStart: this.formatDate(start),
-      weekEnd: this.formatDate(end),
+      weekStart,
+      weekEnd,
       totalHours,
-      contractedHours: user?.contracted_hours || 0,
-      days: daysArray,
+      contractedHours: Number(user.contracted_hours_week),
+      days,
       meta: {
         cachedAt: new Date().toISOString(),
         isOfflineCache: false,
@@ -150,395 +243,323 @@ export class RotaService {
     };
   }
 
-  async getOpenShifts(userId: number, query: any) {
+  // /rota/shifts/open
+  async getOpenShifts(query: any, userId: string, timezone: string) {
+    const today = new Date();
 
-    const values: any[] = [];
-    let where = `WHERE s.employee_id IS NULL`;
+    const fromDate = query.from
+      ? new Date(query.from)
+      : new Date(today.setHours(0, 0, 0, 0));
 
-    console.log('QUERY PARAMS:', query);
-    console.log('VALUES:', values);
+    const toDate = query.to
+      ? new Date(query.to)
+      : new Date(new Date().setDate(new Date().getDate() + 30));
 
-    // Filters
-    if (query.from) {
-      values.push(query.from);
-      where += ` AND s.start_time >= $${values.length}`;
-    }
+    const qb = this.shiftRepo
+      .createQueryBuilder('shift')
+      .leftJoinAndSelect('shift.location', 'location')
+      .where('shift.user_id IS NULL')
+      .andWhere('shift.status = :status', { status: 'open' })
+      .andWhere('shift.start_time BETWEEN :from AND :to', {
+        from: fromDate,
+        to: toDate,
+      });
 
-    if (query.to) {
-      values.push(query.to);
-      where += ` AND s.start_time <= $${values.length}`;
-    }
-
-    if (query.locationId && !isNaN(Number(query.locationId))) {
-      values.push(Number(query.locationId));
-      where += ` AND s.location_id = $${values.length}`;
+    if (query.locationId) {
+      qb.andWhere('shift.location_id = :locationId', {
+        locationId: query.locationId,
+      });
     }
 
     if (query.shiftType) {
-      values.push(query.shiftType);
-      where += ` AND s.shift_type = $${values.length}`;
+      qb.andWhere('shift.type = :shiftType', {
+        shiftType: query.shiftType,
+      });
     }
 
-    // Get user home location
-    const userResult = await pool.query(
-      `SELECT latitude, longitude FROM users WHERE id = $1`,
-      [userId]
-    );
-    const user = userResult.rows[0];
+    const shifts = await qb.getMany();
 
-    // Main query
-    const result = await pool.query(
-      `SELECT 
-        s.*,
-        l.name as location_name,
-        l.latitude,
-        l.longitude,
-        l.full_address
-      FROM shifts s
-      LEFT JOIN locations l ON l.id = s.location_id
-      ${where}
-      ORDER BY s.start_time ASC`,
-      values
-    );
+    const user = await this.userRepo.findOne({
+      where: { id: userId },
+    });
 
-    const shifts: any[] = [];
+    const result: any[] = [];
 
-    for (const row of result.rows) {
+    for (const shift of shifts) {
+      // DISTANCE
+      let distanceKm: number | null = null;
 
-      // distance
-      const distanceKm = this.calculateDistance(
-        user?.latitude,
-        user?.longitude,
-        row.latitude,
-        row.longitude
-      );
+      if (
+        user?.home_latitude &&
+        user?.home_longitude &&
+        shift.location
+      ) {
+        distanceKm =
+          this.calculateDistance(
+            user.home_latitude,
+            user.home_longitude,
+            shift.location.latitude,
+            shift.location.longitude,
+          ) / 1000;
 
-      shifts.push({
-        id: `shft_open_${row.id}`,
-        type: row.shift_type,
-        typeLabel: this.formatShiftType(row.shift_type),
-        accentColour: this.getAccentColour(row.shift_type),
+        distanceKm = Number((distanceKm).toFixed(1));
+      }
 
-        date: this.formatDate(new Date(row.start_time)),
+      // applicant count
+      const applicantCount = await this.claimRepo.count({
+        where: { shift_id: shift.id },
+      });
 
-        displayTimeRange: this.formatTimeRange(row.start_time, row.end_time),
-
-        durationHours: row.duration_hours,
-
-        location: {
-          id: `loc_${row.location_id}`,
-          name: row.location_name,
+      // current user claim
+      const myClaim = await this.claimRepo.findOne({
+        where: {
+          shift_id: shift.id,
+          user_id: userId,
         },
+      });
 
+      const myClaimStatus = myClaim ? myClaim.status : null;
+
+      result.push({
+        id: shift.id,
+        type: shift.type,
+        typeLabel: shift.type_label,
+        accentColour: shift.accent_colour,
+        date: new Date(shift.start_time).toLocaleDateString('en-CA', { timeZone: timezone }),
+        displayTimeRange: this.formatTimeRange(
+          shift.start_time,
+          shift.end_time,
+          timezone,
+        ),
+        durationHours: Number(shift.duration_hours),
+        location: {
+          id: shift.location.id,
+          name: shift.location.name,
+        },
         distanceKm,
-
-        claimDeadline: row.claim_deadline || null,
-
-        applicantCount: 0,
-        myClaimStatus: null,
+        claimDeadline: shift.claim_deadline
+          ? new Date(shift.claim_deadline).toISOString()
+          : null,
+        applicantCount,
+        myClaimStatus,
       });
     }
 
     return {
-      total: shifts.length,
-      shifts,
+      total: result.length,
+      shifts: result,
     };
   }
 
+  // /rota/shifts/:shiftId/clockin
+  async clockIn(
+    shiftId: string,
+    userId: string,
+    body: {
+      latitude: number;
+      longitude: number;
+      accuracy: number;
+      deviceId: string;
+      clientTimestamp: string;
+      isOfflineSync?: boolean;
+    },
+  ) {
+    // GET SHIFT
+    const shift = await this.shiftRepo.findOne({
+      where: { id: shiftId, user_id: userId },
+      relations: ['location'],
+    });
 
-  async clockIn(userId: number, shiftId: number, body: any) {
-
-      const {
-        latitude,
-        longitude,
-        accuracy,
-        deviceId,
-        clientTimestamp,
-      } = body;
-
-      // Get shift + location
-      const shiftResult = await pool.query(
-        `SELECT s.*, l.latitude as loc_lat, l.longitude as loc_lng
-        FROM shifts s
-        LEFT JOIN locations l ON l.id = s.location_id
-        WHERE s.id = $1`,
-        [shiftId]
-      );
-
-      if (shiftResult.rows.length === 0) {
-        throw new BadRequestException('Shift not found');
-      }
-
-      const shift = shiftResult.rows[0];
-
-      // Check shift belongs to user
-      if (shift.employee_id !== userId) {
-        throw new BadRequestException('Not your shift');
-      }
-
-      // Prevent duplicate clock-in
-      const existing = await pool.query(
-        `SELECT * FROM rota_timesheets 
-        WHERE shift_id = $1 AND user_id = $2`,
-        [shiftId, userId]
-      );
-
-      if (existing.rows.length > 0) {
-        throw new BadRequestException('Already clocked in');
-      }
-
-      // Calculate distance (KM → metres)
-      const distanceKm = this.calculateDistance(
-        latitude,
-        longitude,
-        shift.loc_lat,
-        shift.loc_lng
-      );
-
-      const distanceMetres = distanceKm ? Math.round(distanceKm * 1000) : null;
-
-      // Geofence (200m)
-      const isWithinGeofence = distanceMetres !== null && distanceMetres <= 200;
-
-      // Late calculation
-      const shiftStart = new Date(shift.start_time);
-      const clockInTime = new Date(clientTimestamp);
-
-      let isLate = false;
-      let minutesLate = 0;
-
-      if (clockInTime > shiftStart) {
-        isLate = true;
-        minutesLate = Math.floor(
-          (clockInTime.getTime() - shiftStart.getTime()) / 60000
-        );
-      }
-
-      // Remote clock-in
-      const isRemoteClockIn = !isWithinGeofence;
-
-      // Accuracy flag
-      const accuracyFlagged = accuracy > 100;
-
-      // Insert timesheet
-      const insertResult = await pool.query(
-        `INSERT INTO rota_timesheets (
-          shift_id,
-          user_id,
-          clock_in_time,
-          client_timestamp,
-          latitude,
-          longitude,
-          accuracy,
-          device_id,
-          distance_metres,
-          is_within_geofence,
-          is_late,
-          minutes_late,
-          is_remote_clockin,
-          accuracy_flagged
-        )
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
-        RETURNING *`,
-        [
-          shiftId,
-          userId,
-          clockInTime,
-          clientTimestamp,
-          latitude,
-          longitude,
-          accuracy,
-          deviceId,
-          distanceMetres,
-          isWithinGeofence,
-          isLate,
-          minutesLate,
-          isRemoteClockIn,
-          accuracyFlagged,
-        ]
-      );
-
-      const ts = insertResult.rows[0];
-
-      // Response
-      return {
-        timesheetId: `ts_${ts.id}`,
-        clockedInAt: ts.clock_in_time,
-        distanceMetres,
-        isWithinGeofence,
-        isLate,
-        minutesLate,
-        isRemoteClockIn,
-        accuracyFlagged,
-      };
+    if (!shift) {
+      throw new Error('Shift not found or not assigned to user');
     }
 
-    async clockOut(userId: number, timesheetId: number, body: any) {
+    // CALCULATE DISTANCE
+    const distanceMetres = this.calculateDistance(
+      body.latitude,
+      body.longitude,
+      shift.location.latitude,
+      shift.location.longitude,
+    );
 
-        const {
-          clientTimestamp,
-          latitude,
-          longitude,
-          accuracy,
-        } = body;
+    // GEOFENCE CHECK
+    const isWithinGeofence =
+      distanceMetres <= shift.location.geofence_radius_m;
 
-        // Get timesheet
-        const result = await pool.query(
-          `SELECT * FROM rota_timesheets WHERE id = $1`,
-          [timesheetId]
-        );
+    // LATE CALCULATION
+    const shiftStart = new Date(shift.start_time);
+    const clockInTime = new Date(body.clientTimestamp);
 
-        if (result.rows.length === 0) {
-          throw new BadRequestException('Timesheet not found');
-        }
+    const diffMs = clockInTime.getTime() - shiftStart.getTime();
+    const minutesLate = Math.max(0, Math.floor(diffMs / 60000));
 
-        const ts = result.rows[0];
+    const isLate =
+      minutesLate > shift.location.late_threshold_mins;
 
-        // Check ownership
-        if (ts.user_id !== userId) {
-          throw new BadRequestException('Not your timesheet');
-        }
+    // ACCURACY FLAG
+    const accuracyFlagged = body.accuracy > 100;
 
-        // Prevent duplicate clock-out
-        if (ts.clock_out_time) {
-          throw new BadRequestException('Already clocked out');
-        }
+    // REMOTE CLOCK-IN
+    const isRemoteClockIn = !isWithinGeofence;
 
-        // Calculate hours worked
-        const clockInTime = new Date(ts.clock_in_time);
-        const clockOutTime = new Date(clientTimestamp);
+    // Prevent duplicate clock-in
+    const existing = await this.timesheetRepo.findOne({
+      where: {
+        shift_id: shiftId,
+        user_id: userId,
+        clocked_out_at: IsNull(),
+      },
+    });
 
-        const hoursWorked =
-          (clockOutTime.getTime() - clockInTime.getTime()) /
-          (1000 * 60 * 60);
-
-        // Update timesheet
-        const updateResult = await pool.query(
-          `UPDATE rota_timesheets
-          SET 
-            clock_out_time = $1,
-            clock_out_latitude = $2,
-            clock_out_longitude = $3,
-            clock_out_accuracy = $4,
-            hours_worked = $5,
-            status = 'pending_approval'
-          WHERE id = $6
-          RETURNING *`,
-          [
-            clockOutTime,
-            latitude || null,
-            longitude || null,
-            accuracy || null,
-            hoursWorked,
-            timesheetId,
-          ]
-        );
-
-        const updated = updateResult.rows[0];
-
-        // Response
-        return {
-          timesheetId: `ts_${updated.id}`,
-          clockedInAt: updated.clock_in_time,
-          clockedOutAt: updated.clock_out_time,
-          hoursWorked: Number(hoursWorked.toFixed(2)),
-          status: updated.status,
-        };
-      }
-
-  // Helper functions
-
-  formatDate(date: Date): string {
-    return date.toISOString().split('T')[0];
-  }
-
-  formatTimeRange(start: string, end: string) {
-    return `${new Date(start).toLocaleTimeString('en-US', {
-      hour: 'numeric',
-      minute: '2-digit',
-      hour12: true,
-    })} – ${new Date(end).toLocaleTimeString('en-US', {
-      hour: 'numeric',
-      minute: '2-digit',
-      hour12: true,
-    })}`;
-  }
-
-  isClockInAvailable(startTime: string) {
-    const now = new Date();
-    const start = new Date(startTime);
-
-    const diff = (start.getTime() - now.getTime()) / (1000 * 60);
-
-    return diff <= 30 && diff >= -30;
-  }
-
-  getWeekRange(offset: number) {
-    const today = new Date();
-    const day = today.getDay();
-
-    const diffToMonday = day === 0 ? -6 : 1 - day;
-
-    const monday = new Date(today);
-    monday.setDate(today.getDate() + diffToMonday + offset * 7);
-
-    const sunday = new Date(monday);
-    sunday.setDate(monday.getDate() + 6);
-
-    monday.setHours(0, 0, 0, 0);
-    sunday.setHours(23, 59, 59, 999);
-
-    return { start: monday, end: sunday };
-  }
-
-  getOrdinal(day: number) {
-    if (day > 3 && day < 21) return 'th';
-    switch (day % 10) {
-      case 1: return 'st';
-      case 2: return 'nd';
-      case 3: return 'rd';
-      default: return 'th';
+    if (existing) {
+      throw new BadRequestException('Already clocked in');
     }
-  }
 
-  formatShiftType(type: string) {
-    const map = {
-      sleeping_night_1to1: '1:1 Sleeping Night',
-      day_support: 'Day Support Shift',
+    // CREATE TIMESHEET
+    const timesheet = this.timesheetRepo.create({
+      shift_id: shift.id,
+      user_id: userId,
+      location_id: shift.location.id,
+
+      clocked_in_at: new Date(body.clientTimestamp),
+      clocked_in_server_at: new Date(),
+
+      clock_in_lat: body.latitude,
+      clock_in_lng: body.longitude,
+      clock_in_accuracy_m: body.accuracy,
+
+      distance_metres: distanceMetres,
+      is_within_geofence: isWithinGeofence,
+      is_remote_clock_in: isRemoteClockIn,
+      accuracy_flagged: accuracyFlagged,
+
+      is_late: isLate,
+      minutes_late: minutesLate,
+
+      device_id: body.deviceId,
+      is_offline_sync: body.isOfflineSync || false,
+    });
+
+    const saved = await this.timesheetRepo.save(timesheet);
+
+    // RESPONSE
+    return {
+      timesheetId: saved.id,
+      clockedInAt: new Date(saved.clocked_in_at).toISOString(),
+      distanceMetres: Math.round(distanceMetres),
+      isWithinGeofence,
+      isLate,
+      minutesLate,
+      isRemoteClockIn,
+      accuracyFlagged,
     };
-    return map[type] || type;
   }
 
-  getAccentColour(type: string) {
-    const map = {
-      sleeping_night_1to1: '#3b93f3',
-      day_support: '#F5A623',
+  // /rota/timesheets/:id/clockout
+  async clockOut(
+    timesheetId: string,
+    userId: string,
+    body: {
+      clientTimestamp: string;
+      latitude?: number;
+      longitude?: number;
+      accuracy?: number;
+      isOfflineSync?: boolean;
+    },
+  ) {
+    // GET TIMESHEET
+    const ts = await this.timesheetRepo.findOne({
+      where: { id: timesheetId, user_id: userId },
+    });
+
+    if (!ts) {
+      throw new BadRequestException('Timesheet not found');
+    }
+
+    // PREVENT DUPLICATE CLOCK-OUT
+    if (ts.clocked_out_at) {
+      throw new BadRequestException('Already clocked out');
+    }
+
+    // SET CLOCK-OUT TIMES
+    const clockOutTime = body.clientTimestamp
+      ? new Date(body.clientTimestamp)
+      : new Date();
+
+    ts.clocked_out_at = clockOutTime;
+    ts.clocked_out_server_at = new Date();
+
+    // OPTIONAL GPS DATA
+    if (body.latitude) ts.clock_out_lat = body.latitude;
+    if (body.longitude) ts.clock_out_lng = body.longitude;
+    if (body.accuracy) ts.clock_out_accuracy_m = body.accuracy;
+
+    ts.is_offline_sync = body.isOfflineSync || false;
+
+    // CALCULATE HOURS WORKED
+    const diffMs =
+      new Date(ts.clocked_out_at).getTime() -
+      new Date(ts.clocked_in_at).getTime();
+
+    const hoursWorked = diffMs / (1000 * 60 * 60);
+
+    ts.hours_worked = Number(hoursWorked.toFixed(2));
+
+    // SAVE
+    const saved = await this.timesheetRepo.save(ts);
+
+    // RESPONSE
+    return {
+      timesheetId: saved.id,
+      clockedInAt: new Date(saved.clocked_in_at).toISOString(),
+      clockedOutAt: new Date(saved.clocked_out_at).toISOString(),
+      hoursWorked: saved.hours_worked,
+      status: 'pending_approval',
     };
-    return map[type] || '#3b93f3';
   }
 
-  getInitials(name: string) {
-    if (!name) return '';
-    return name.split(' ').map(n => n[0]).join('.') + '.';
+  // HELPERS
+
+  // Time format
+  private formatTimeRange(start: Date | string, end: Date | string, tz: string) {
+    const startTime = new Intl.DateTimeFormat('en-GB', {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: true,
+      timeZone: tz,
+    }).format(typeof start === 'string' ? new Date(start) : start);
+
+    const endTime = new Intl.DateTimeFormat('en-GB', {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: true,
+      timeZone: tz,
+    }).format(typeof end === 'string' ? new Date(end) : end);
+
+    return `${startTime} - ${endTime}`;
   }
 
-  calculateDistance(lat1: number, lon1: number, lat2: number, lon2: number) {
-    if (!lat1 || !lon1 || !lat2 || !lon2) return null;
+  // Distance calculator using Haversine formula
+  private calculateDistance(
+    lat1: number,
+    lon1: number,
+    lat2: number,
+    lon2: number,
+  ): number {
+    const R = 6371000;
+    const toRad = (v: number) => (v * Math.PI) / 180;
 
-    const R = 6371;
-    const dLat = this.deg2rad(lat2 - lat1);
-    const dLon = this.deg2rad(lon2 - lon1);
+    const dLat = toRad(lat2 - lat1);
+    const dLon = toRad(lon2 - lon1);
 
     const a =
       Math.sin(dLat / 2) ** 2 +
-      Math.cos(this.deg2rad(lat1)) *
-      Math.cos(this.deg2rad(lat2)) *
-      Math.sin(dLon / 2) ** 2;
+      Math.cos(toRad(lat1)) *
+        Math.cos(toRad(lat2)) *
+        Math.sin(dLon / 2) ** 2;
 
-    return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-  }
+    const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 
-  deg2rad(deg: number) {
-    return deg * (Math.PI / 180);
+    return R * c;
   }
 }
