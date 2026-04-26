@@ -1,6 +1,7 @@
-import { Injectable, BadRequestException, } from '@nestjs/common';
+import { Injectable, BadRequestException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, IsNull, Between } from 'typeorm';
+import { ConfigService } from '@nestjs/config';
 
 import { Shift } from './entities/rota_shift.entity';
 import { RotaTimesheet } from './entities/rota_timesheet.entity';
@@ -29,7 +30,13 @@ export class RotaService {
 
     @InjectRepository(RotaOpenShiftClaim)
     private claimRepo: Repository<RotaOpenShiftClaim>,
+
+    private readonly configService: ConfigService,
   ) {}
+
+  private get defaultTimezone(): string {
+    return this.configService.get<string>('DEFAULT_TIMEZONE') ?? 'UTC';
+  }
 
   // /rota/shifts/mine
 
@@ -38,9 +45,11 @@ export class RotaService {
     weekOffset: number,
     timezone: string,
   ) {
-    if (weekOffset === undefined || !timezone) {
-      throw new BadRequestException('weekOffset and timezone required');
+    if (isNaN(weekOffset)) {
+      throw new BadRequestException('weekOffset is required and must be a number');
     }
+
+    const tz = timezone || this.defaultTimezone;
 
     const user = await this.userRepo.findOne({
       where: { id: userId },
@@ -81,7 +90,7 @@ export class RotaService {
     const daysMap: any = {};
 
     for (const shift of shifts) {
-      const date = new Date(shift.start_time).toLocaleDateString('en-CA', { timeZone: 'Europe/London' });
+      const date = new Date(shift.start_time).toLocaleDateString('en-CA', { timeZone: tz });
       const dateObj = new Date(date);
 
       // OPEN SHIFT CHECK
@@ -172,7 +181,7 @@ export class RotaService {
           displayTimeRange: this.formatTimeRange(
             shift.start_time,
             shift.end_time,
-            timezone,
+            tz,
           ),
           location: {
             id: shift.location.id,
@@ -207,7 +216,7 @@ export class RotaService {
     });
 
     for (const os of openShifts) {
-      const dateStr = new Date(os.start_time).toLocaleDateString('en-CA', { timeZone: timezone });
+      const dateStr = new Date(os.start_time).toLocaleDateString('en-CA', { timeZone: tz });
 
       // check if already exists (user already has shift that day)
       if (!daysMap[dateStr]) {
@@ -245,6 +254,7 @@ export class RotaService {
 
   // /rota/shifts/open
   async getOpenShifts(query: any, userId: string, timezone: string) {
+    const tz = timezone || this.defaultTimezone;
     const today = new Date();
 
     const fromDate = query.from
@@ -325,11 +335,11 @@ export class RotaService {
         type: shift.type,
         typeLabel: shift.type_label,
         accentColour: shift.accent_colour,
-        date: new Date(shift.start_time).toLocaleDateString('en-CA', { timeZone: timezone }),
+        date: new Date(shift.start_time).toLocaleDateString('en-CA', { timeZone: tz }),
         displayTimeRange: this.formatTimeRange(
           shift.start_time,
           shift.end_time,
-          timezone,
+          tz,
         ),
         durationHours: Number(shift.duration_hours),
         location: {
